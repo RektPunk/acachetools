@@ -1,18 +1,12 @@
 [project]
 name = "acachetools"
-version = "0.1.4"
+version = "0.1.5"
 description = "Async cachetools decorators with stampede protection."
 readme = "README.md"
-authors = [
-    {name = "RektPunk", email = "rektpunk@gmail.com"},
-]
+authors = [{ name = "RektPunk", email = "rektpunk@gmail.com" }]
 requires-python = ">=3.10"
-classifiers = [
-    "Topic :: Software Development :: Libraries :: Python Modules"
-]
-dependencies = [
-    "cachetools>=7.1.4",
-]
+classifiers = ["Topic :: Software Development :: Libraries :: Python Modules"]
+dependencies = ["cachetools>=7.1.4"]
 
 [project.urls]
 repository = "https://github.com/RektPunk/acachetools"
@@ -22,10 +16,7 @@ requires = ["uv_build>=0.11.23,<0.12.0"]
 build-backend = "uv_build"
 
 [dependency-groups]
-dev = [
-    "pytest>=9.1.1",
-    "pytest-asyncio>=1.4.0",
-]
+dev = ["pytest>=9.1.1", "pytest-asyncio>=1.4.0"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
@@ -33,5 +24,5 @@ asyncio_default_fixture_loop_scope = "function"
 
 
 [tool.ruff.lint]
-select = ["B","E","F","I","UP","SIM"]
+select = ["B", "E", "F", "I", "UP", "SIM"]
 ignore = ["E501"]

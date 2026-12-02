@@ -9,6 +9,8 @@ from cachetools.keys import hashkey, methodkey
 P = ParamSpec("P")
 R = TypeVar("R", covariant=True)
 
+_MISSING = object()
+
 
 class CachedAsyncFunction(Protocol[P, R]):
     def __call__(self, *args: P.args, **kwargs: P.kwargs) -> Coroutine[Any, Any, R]: ...
@@ -25,94 +27,102 @@ class CachedAsyncMethod(Protocol[P, R]):
 
 
 def _remove_if_current(
-    cache_store: MutableMapping[Any, asyncio.Future[Any]],
-    cache_key: Any,
-    future: asyncio.Future[Any],
+    store: MutableMapping[Any, Any],
+    key: Any,
+    value: Any,
 ) -> None:
-    if cache_store.get(cache_key) is future:
-        cache_store.pop(cache_key, None)
+    if store.get(key) is value:
+        store.pop(key, None)
 
 
 async def _run_cached(
-    cache_store: MutableMapping[Any, asyncio.Future[R]],
+    cache_store: MutableMapping[Any, Any],
+    inflight_store: dict[Any, tuple[MutableMapping[Any, Any], asyncio.Task[R]]],
+    inflight_key: Any,
     cache_key: Any,
     coro_factory: Callable[[], Coroutine[Any, Any, R]],
 ) -> R:
     while True:
-        future = cache_store.get(cache_key)
+        # Completed results live in the user-provided cache.
+        cached_value = cache_store.get(cache_key, _MISSING)
+        if cached_value is not _MISSING:
+            return cast("R", cached_value)
 
-        # Cache hit
-        if future is not None:
-            if future.cancelled():
-                # Cached Future was cancelled
-                _remove_if_current(cache_store, cache_key, future)
+        entry = inflight_store.get(inflight_key)
+        # Cache hit for an in-flight computation
+        if entry is not None:
+            task = entry[1]
+            if task.cancelled():
+                _remove_if_current(inflight_store, inflight_key, entry)
                 continue
 
-            if not future.done():
-                # Another task is still computing this key
-                # Wait for the shared result instead of recomputing
-                return await asyncio.shield(future)
+            if task.done():
+                # Failed computations are not cached.
+                if task.exception() is not None:
+                    _remove_if_current(inflight_store, inflight_key, entry)
+                    continue
+                return cast("R", task.result())
 
-            # Cached computation completed
-            try:
-                return future.result()
-            except Exception:
-                # Failed results are not cached
-                _remove_if_current(cache_store, cache_key, future)
-                continue
+            if task.get_loop() is not asyncio.get_running_loop():
+                raise RuntimeError("Use one event loop per decorated function/cache.")
 
-        # Cache miss
-        loop = asyncio.get_running_loop()
-        shared_future: asyncio.Future[R] = loop.create_future()
-        existing = cache_store.setdefault(
-            cache_key,
-            shared_future,
+            # Every caller is an equal waiter.
+            return await asyncio.shield(task)
+
+        return cast(
+            "R",
+            await asyncio.shield(
+                _run_inflight(
+                    cache_store=cache_store,
+                    inflight_store=inflight_store,
+                    inflight_key=inflight_key,
+                    cache_key=cache_key,
+                    coro_factory=coro_factory,
+                )
+            ),
         )
 
-        # Another task already registered a Future for this cache key.
-        if existing is not shared_future:
-            continue
 
-        try:
-            result = await coro_factory()
+def _run_inflight(
+    cache_store: MutableMapping[Any, Any],
+    inflight_store: dict[Any, tuple[MutableMapping[Any, Any], asyncio.Task[R]]],
+    inflight_key: Any,
+    cache_key: Any,
+    coro_factory: Callable[[], Coroutine[Any, Any, R]],
+) -> asyncio.Task[R]:
+    entry: tuple[MutableMapping[Any, Any], asyncio.Task[R]] | None = None
 
-            if not shared_future.done():
-                shared_future.set_result(result)
-
-        except asyncio.CancelledError:
-            # The owner task was cancelled
-            _remove_if_current(cache_store, cache_key, shared_future)
-
-            if not shared_future.done():
-                shared_future.cancel()
-
-            raise
-
-        except Exception as exc:
-            # Exceptions are not cached
-            _remove_if_current(cache_store, cache_key, shared_future)
-
-            if not shared_future.done():
-                shared_future.set_exception(exc)
-                # Future exception was never retrieved
-                shared_future.exception()
-
-            raise
-        finally:
-            # Ensure the shared Future is never left pending
-            if not shared_future.done():
-                _remove_if_current(cache_store, cache_key, shared_future)
-                shared_future.cancel()
+    async def compute() -> R:
+        result = await coro_factory()
+        if entry is not None and inflight_store.get(inflight_key) is entry:
+            cache_store[cache_key] = result
 
         return result
 
+    task = asyncio.create_task(compute())
+    entry = (cache_store, task)
+    inflight_store[inflight_key] = entry
+
+    def on_done(done_task: asyncio.Task[R]) -> None:
+        _remove_if_current(inflight_store, inflight_key, entry)
+        if not done_task.cancelled():
+            # Retrieve the exception so it is not reported as never retrieved,
+            # even when every waiter has gone away.
+            done_task.exception()
+
+    task.add_done_callback(on_done)
+    return task
+
 
 def _clear_cache(
-    cache_store: MutableMapping[Any, asyncio.Future[Any]],
+    cache_store: MutableMapping[Any, Any],
+    inflight_store: dict[Any, tuple[MutableMapping[Any, Any], asyncio.Task[Any]]],
 ) -> None:
-    for future in list(cache_store.values()):
-        if not future.done():
-            future.cancel()
+    for inflight_key, entry in list(inflight_store.items()):
+        if entry[0] is not cache_store:
+            continue
+        # Detach the computation instead of cancelling it.
+        inflight_store.pop(inflight_key, None)
 
     cache_store.clear()
 
@@ -128,20 +138,24 @@ def cached(
         if not iscoroutinefunction(fn):
             raise TypeError(f"Expected Coroutine function, got {fn}")
 
-        cache_store = cast("MutableMapping[Any, asyncio.Future[R]]", cache)
+        cache_store = cache
+        inflight_store: dict[Any, tuple[MutableMapping[Any, Any], asyncio.Task[R]]] = {}
 
         async def wrapper(
             *args: P.args,
             **kwargs: P.kwargs,
         ) -> R:
+            cache_key = key(*args, **kwargs)
             return await _run_cached(
                 cache_store=cache_store,
-                cache_key=key(*args, **kwargs),
+                inflight_store=inflight_store,
+                inflight_key=cache_key,
+                cache_key=cache_key,
                 coro_factory=lambda: fn(*args, **kwargs),
             )
 
         def cache_clear() -> None:
-            _clear_cache(cache_store)
+            _clear_cache(cache_store, inflight_store)
 
         wrapped = cast("CachedAsyncFunction[P, R]", update_wrapper(wrapper, fn))
         wrapped.cache = cache_store
@@ -166,18 +180,20 @@ def cachedmethod(
         if not iscoroutinefunction(method):
             raise TypeError(f"Expected coroutine function, got {method!r}")
 
+        inflight_store: dict[Any, tuple[MutableMapping[Any, Any], asyncio.Task[R]]] = {}
+
         async def wrapper(
             self: Any,
             *args: P.args,
             **kwargs: P.kwargs,
         ) -> R:
-            cache_store = cast(
-                "MutableMapping[Any, asyncio.Future[R]]",
-                cache(self),
-            )
+            cache_store = cache(self)
+            cache_key = key(self, *args, **kwargs)
             return await _run_cached(
                 cache_store=cache_store,
-                cache_key=key(self, *args, **kwargs),
+                inflight_store=inflight_store,
+                inflight_key=(id(cache_store), cache_key),
+                cache_key=cache_key,
                 coro_factory=lambda: method(
                     self,
                     *args,
@@ -186,11 +202,8 @@ def cachedmethod(
             )
 
         def cache_clear(self: Any) -> None:
-            cache_store = cast(
-                "MutableMapping[Any, asyncio.Future[Any]]",
-                cache(self),
-            )
-            _clear_cache(cache_store)
+            cache_store = cache(self)
+            _clear_cache(cache_store, inflight_store)
 
         wrapped = cast("CachedAsyncMethod[P, R]", update_wrapper(wrapper, method))
         wrapped.cache = cache

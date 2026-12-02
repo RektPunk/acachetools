@@ -158,12 +158,14 @@ async def test_cachedmethod_waiter_cancellation_does_not_affect_others():
     assert mock.call_count == 1
 
 
-async def test_cachedmethod_owner_cancellation_cancels_waiters():
+async def test_cachedmethod_owner_cancellation_does_not_cancel_waiters():
     started = asyncio.Event()
+    release = asyncio.Event()
 
     async def mock_coro(self, *args: Any, **kwargs: Any):
         started.set()
-        await asyncio.Future()
+        await release.wait()
+        return "ok"
 
     mock = AsyncMock(side_effect=mock_coro)
     decorated = cachedmethod(resolver)(mock)
@@ -175,9 +177,16 @@ async def test_cachedmethod_owner_cancellation_cancels_waiters():
     waiter2 = asyncio.create_task(decorated(service, "key"))
     await asyncio.sleep(0)
     owner.cancel()
+    release.set()
 
     results = await asyncio.gather(owner, waiter1, waiter2, return_exceptions=True)
-    assert all(isinstance(r, asyncio.CancelledError) for r in results)
+    assert isinstance(results[0], asyncio.CancelledError)
+    assert results[1] == "ok"
+    assert results[2] == "ok"
+    assert mock.call_count == 1
+
+    # The detached computation still populated the cache.
+    assert await decorated(service, "key") == "ok"
     assert mock.call_count == 1
 
 
@@ -214,28 +223,24 @@ async def test_cachedmethod_cache_clear_discards_running_result():
     await asyncio.sleep(0)
 
     decorated.cache_clear(service)
-    waiter_result = await asyncio.gather(
-        waiter,
-        return_exceptions=True,
-    )
-
-    assert isinstance(waiter_result[0], asyncio.CancelledError)
-
     release.set()
 
-    assert await owner == "ok"
+    assert await asyncio.gather(owner, waiter) == ["ok", "ok"]
     assert mock.call_count == 1
 
+    # The running result was not stored in the cleared cache.
     assert await decorated(service) == "ok"
     assert mock.call_count == 2
 
 
-async def test_cachedmethod_cache_clear_cancels_waiters():
+async def test_cachedmethod_cache_clear_does_not_cancel_inflight():
     started = asyncio.Event()
+    release = asyncio.Event()
 
     async def mock_coro(self):
         started.set()
-        await asyncio.Future()
+        await release.wait()
+        return "ok"
 
     mock = AsyncMock(side_effect=mock_coro)
     decorated = cachedmethod(resolver)(mock)
@@ -248,31 +253,9 @@ async def test_cachedmethod_cache_clear_cancels_waiters():
     await asyncio.sleep(0)
     decorated.cache_clear(service)
 
-    result = await asyncio.gather(
-        waiter,
-        return_exceptions=True,
-    )
-    assert isinstance(result[0], asyncio.CancelledError)
+    release.set()
 
-    owner.cancel()
-    await asyncio.gather(owner, return_exceptions=True)
-
-
-async def test_cachedmethod_recovers_from_cancelled_future():
-    service = DummyService()
-    loop = asyncio.get_running_loop()
-    future = loop.create_future()
-    future.cancel()
-
-    service.my_cache["key"] = future
-    mock = AsyncMock(return_value="ok")
-    decorated = cachedmethod(
-        resolver,
-        key=lambda *_args, **_kwargs: "key",
-    )(mock)
-
-    assert await decorated(service) == "ok"
-    assert mock.call_count == 1
+    assert await asyncio.gather(owner, waiter) == ["ok", "ok"]
 
 
 async def test_cachedmethod_uses_custom_key_function():
@@ -291,3 +274,39 @@ async def test_cachedmethod_uses_custom_key_function():
     assert key.call_count == 2
     key.assert_any_call(service, 1)
     key.assert_any_call(service, 2)
+
+
+async def test_cachedmethod_concurrent_instances_do_not_share_inflight():
+    class Service:
+        def __init__(self, index: int):
+            self.index = index
+            self.cache: dict[Any, Any] = {}
+
+    started = [asyncio.Event(), asyncio.Event()]
+    release = asyncio.Event()
+    calls = 0
+
+    async def mock_coro(self: Service, value: str):
+        nonlocal calls
+        calls += 1
+        started[self.index].set()
+        await release.wait()
+        return self.index, value
+
+    mock = AsyncMock(side_effect=mock_coro)
+    decorated = cachedmethod(lambda self: self.cache)(mock)
+    first, second = Service(0), Service(1)
+
+    task1 = asyncio.create_task(decorated(first, "key"))
+    task2 = asyncio.create_task(decorated(second, "key"))
+
+    await asyncio.gather(started[0].wait(), started[1].wait())
+
+    assert calls == 2
+
+    release.set()
+
+    assert await asyncio.gather(task1, task2) == [
+        (0, "key"),
+        (1, "key"),
+    ]

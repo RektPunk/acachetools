@@ -1,10 +1,11 @@
 import asyncio
+import threading
 from contextvars import ContextVar
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from cachetools import TTLCache
+from cachetools import LRUCache, TTLCache
 
 from acachetools import cached
 
@@ -22,7 +23,7 @@ def test_cached_rejects_non_coroutine_function():
     decorator = cached({})
 
     with pytest.raises(TypeError, match="Expected Coroutine"):
-        decorator(sync_function)
+        decorator(sync_function)  # type: ignore
 
     with pytest.raises(TypeError, match="Expected Coroutine"):
         decorator(123)  # type: ignore
@@ -122,7 +123,7 @@ async def test_cached_does_not_cache_failed_result():
     assert len(mock.mock_calls) == 2
 
 
-async def test_cached_context_variables_are_maintained():
+async def test_cached_context_variables_are_isolated():
     ctx_var.set("parent_value")
 
     async def writer_coro():
@@ -131,13 +132,15 @@ async def test_cached_context_variables_are_maintained():
         return "done"
 
     decorated_fn = cached({})(writer_coro)
-    await decorated_fn()
+    assert await decorated_fn() == "done"
 
-    assert ctx_var.get() == "mutated_inside"
+    # The computation runs in its own task with a copied context, so changes
+    # made inside it do not leak back to the caller.
+    assert ctx_var.get() == "parent_value"
 
 
 async def test_cached_cache_clear_removes_all_entries():
-    cache: dict[Any, asyncio.Future[str]] = {}
+    cache: dict[Any, str] = {}
     mock = AsyncMock(return_value="bar")
     decorated_fn = cached(cache)(mock)
     assert decorated_fn.cache is cache
@@ -190,12 +193,14 @@ async def test_cached_waiter_cancellation_does_not_affect_others():
     assert mock.call_count == 1
 
 
-async def test_cached_owner_cancellation_cancels_waiters():
+async def test_cached_owner_cancellation_does_not_cancel_waiters():
     started = asyncio.Event()
+    release = asyncio.Event()
 
     async def mock_coro(*args: Any, **kwargs: Any):
         started.set()
-        await asyncio.Future()
+        await release.wait()
+        return "ok"
 
     mock = AsyncMock(side_effect=mock_coro)
     decorated_fn = cached({})(mock)
@@ -207,6 +212,7 @@ async def test_cached_owner_cancellation_cancels_waiters():
     await asyncio.sleep(0)
 
     owner.cancel()
+    release.set()
 
     results = await asyncio.gather(
         owner,
@@ -215,8 +221,13 @@ async def test_cached_owner_cancellation_cancels_waiters():
         return_exceptions=True,
     )
 
-    assert all(isinstance(result, asyncio.CancelledError) for result in results)
+    assert isinstance(results[0], asyncio.CancelledError)
+    assert results[1] == "ok"
+    assert results[2] == "ok"
+    assert mock.call_count == 1
 
+    # The detached computation still populated the cache.
+    assert await decorated_fn("key") == "ok"
     assert mock.call_count == 1
 
 
@@ -250,28 +261,24 @@ async def test_cached_cache_clear_discards_running_result():
     await asyncio.sleep(0)
 
     decorated_fn.cache_clear()
-    waiter_result = await asyncio.gather(
-        waiter,
-        return_exceptions=True,
-    )
-
-    assert isinstance(waiter_result[0], asyncio.CancelledError)
-
     release.set()
 
-    assert await owner == "ok"
+    assert await asyncio.gather(owner, waiter) == ["ok", "ok"]
     assert mock.call_count == 1
 
+    # The running result was not stored in the cleared cache.
     assert await decorated_fn() == "ok"
     assert mock.call_count == 2
 
 
-async def test_cached_cache_clear_cancels_waiters():
+async def test_cached_cache_clear_does_not_cancel_inflight():
     started = asyncio.Event()
+    release = asyncio.Event()
 
     async def mock_coro():
         started.set()
-        await asyncio.Future()
+        await release.wait()
+        return "ok"
 
     mock = AsyncMock(side_effect=mock_coro)
     decorated_fn = cached({})(mock)
@@ -283,31 +290,94 @@ async def test_cached_cache_clear_cancels_waiters():
     await asyncio.sleep(0)
     decorated_fn.cache_clear()
 
-    result = await asyncio.gather(
-        waiter,
-        return_exceptions=True,
-    )
-    assert isinstance(result[0], asyncio.CancelledError)
+    release.set()
+
+    assert await asyncio.gather(owner, waiter) == ["ok", "ok"]
+
+
+async def test_cached_cache_clear_allows_fresh_computation_for_new_callers():
+    first_started = asyncio.Event()
+    second_started = asyncio.Event()
+    release_first = asyncio.Event()
+    release_second = asyncio.Event()
+    calls = 0
+
+    @cached({})
+    async def fn(key: str):
+        nonlocal calls
+        calls += 1
+        call_id = calls
+        if call_id == 1:
+            first_started.set()
+            await release_first.wait()
+        else:
+            second_started.set()
+            await release_second.wait()
+        return key, call_id
+
+    old_owner = asyncio.create_task(fn("key"))
+    await first_started.wait()
+
+    old_waiter = asyncio.create_task(fn("key"))
+    await asyncio.sleep(0)
+
+    fn.cache_clear()
+
+    # A caller arriving after the clear must not join the detached computation.
+    new_caller = asyncio.create_task(fn("key"))
+    await second_started.wait()
+    assert calls == 2
+
+    release_first.set()
+    assert await asyncio.gather(old_owner, old_waiter) == [
+        ("key", 1),
+        ("key", 1),
+    ]
+
+    # The old computation did not repopulate the cleared cache.
+    assert fn.cache == {}
+
+    release_second.set()
+    assert await new_caller == ("key", 2)
+    assert fn.cache == {("key",): ("key", 2)}
+    assert await fn("key") == ("key", 2)
+    assert calls == 2
+
+
+async def test_cached_computation_continues_when_all_waiters_cancel():
+    started = asyncio.Event()
+    release = asyncio.Event()
+    finished = asyncio.Event()
+    calls = 0
+
+    @cached({})
+    async def fn():
+        nonlocal calls
+        calls += 1
+        started.set()
+        await release.wait()
+        finished.set()
+        return "ok"
+
+    owner = asyncio.create_task(fn())
+    await started.wait()
+
+    waiter = asyncio.create_task(fn())
+    await asyncio.sleep(0)
 
     owner.cancel()
-    await asyncio.gather(owner, return_exceptions=True)
+    waiter.cancel()
+    await asyncio.gather(owner, waiter, return_exceptions=True)
 
+    release.set()
+    await finished.wait()
 
-async def test_cached_recovers_from_cancelled_future():
-    cache: dict[Any, asyncio.Future[str]] = {}
-    loop = asyncio.get_running_loop()
-    future = loop.create_future()
-    future.cancel()
+    assert calls == 1
 
-    cache["key"] = future
-    mock = AsyncMock(return_value="ok")
-    decorated_fn = cached(
-        cache,
-        key=lambda *_args, **_kwargs: "key",
-    )(mock)
-
-    assert await decorated_fn() == "ok"
-    assert mock.call_count == 1
+    # The detached computation still populated the cache.
+    assert await fn() == "ok"
+    assert calls == 1
+    assert fn.cache == {(): "ok"}
 
 
 async def test_cached_uses_custom_key_function():
@@ -342,3 +412,153 @@ async def test_cached_works_with_ttl_cache():
 
     assert await decorated_fn() == "ok"
     assert mock.call_count == 2
+
+
+async def test_cached_stores_result_not_future():
+    mock = AsyncMock(return_value="bar")
+    decorated_fn = cached({})(mock)
+
+    await decorated_fn("foo")
+
+    assert decorated_fn.cache == {("foo",): "bar"}
+
+
+async def test_cached_treats_future_result_as_a_value():
+    future = asyncio.get_running_loop().create_future()
+    future.set_result("ok")
+    mock = AsyncMock(return_value=future)
+
+    decorated_fn = cached({})(mock)
+
+    assert await decorated_fn() is future
+    assert await decorated_fn() is future
+    assert mock.call_count == 1
+    assert decorated_fn.cache == {(): future}
+
+
+async def test_cached_ttl_does_not_expire_while_computing():
+    now = 0.0
+    calls = 0
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    @cached(TTLCache(maxsize=10, ttl=1, timer=lambda: now))
+    async def fn():
+        nonlocal calls
+        calls += 1
+        started.set()
+        await release.wait()
+        return calls
+
+    first = asyncio.create_task(fn())
+    await started.wait()
+
+    now = 2.0  # Would expire if the in-flight Future were stored in the cache.
+    second = asyncio.create_task(fn())
+    await asyncio.sleep(0)
+
+    assert calls == 1
+
+    release.set()
+
+    assert await asyncio.gather(first, second) == [1, 1]
+    assert calls == 1
+
+
+async def test_cached_ttl_starts_when_result_is_cached():
+    now = 0.0
+    calls = 0
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    @cached(TTLCache(maxsize=10, ttl=1, timer=lambda: now))
+    async def fn():
+        nonlocal calls
+        calls += 1
+        started.set()
+        await release.wait()
+        return calls
+
+    first = asyncio.create_task(fn())
+    await started.wait()
+
+    now = 0.9
+    release.set()
+
+    assert await first == 1
+
+    now = 1.1  # Only 0.2 seconds after completion.
+    assert await fn() == 1
+    assert calls == 1
+
+
+async def test_cached_does_not_duplicate_when_pending_entry_is_evicted():
+    calls = 0
+    started = {1: asyncio.Event(), 2: asyncio.Event()}
+    release = {1: asyncio.Event(), 2: asyncio.Event()}
+
+    @cached(LRUCache(maxsize=1))
+    async def fn(key: int):
+        nonlocal calls
+        calls += 1
+        call_id = calls
+        started[key].set()
+        await release[key].wait()
+        return key, call_id
+
+    first = asyncio.create_task(fn(1))
+    await started[1].wait()
+
+    second = asyncio.create_task(fn(2))
+    await started[2].wait()  # Evicts key 1 from the result cache.
+
+    third = asyncio.create_task(fn(1))
+    await asyncio.sleep(0)
+
+    assert calls == 2
+
+    release[1].set()
+    release[2].set()
+
+    results = await asyncio.gather(first, second, third)
+    assert results[0] == results[2] == (1, 1)
+    assert results[1] == (2, 2)
+
+
+def test_cached_rejects_pending_task_from_a_different_event_loop():
+    started = threading.Event()
+    release = threading.Event()
+    errors: list[BaseException] = []
+
+    @cached({})
+    async def fn():
+        started.set()
+        while not release.is_set():
+            await asyncio.sleep(0.01)
+        return "ok"
+
+    def run_first_loop() -> None:
+        async def main() -> None:
+            try:
+                assert await fn() == "ok"
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        asyncio.run(main())
+
+    thread = threading.Thread(target=run_first_loop)
+    thread.start()
+    try:
+        assert started.wait(timeout=1)
+
+        async def call_from_second_loop() -> None:
+            with pytest.raises(RuntimeError, match="Use one event loop"):
+                await fn()
+
+        asyncio.run(call_from_second_loop())
+    finally:
+        release.set()
+        thread.join(timeout=1)
+
+    assert not thread.is_alive()
+    assert errors == []
