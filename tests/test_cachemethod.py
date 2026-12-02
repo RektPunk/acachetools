@@ -3,6 +3,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from cachetools import Cache
 
 from acachetools import cachedmethod
 
@@ -108,6 +109,25 @@ async def test_cachedmethod_does_not_cache_failed_result():
 
     assert await decorated(service) == "success_value"
     assert len(mock.mock_calls) == 2
+
+
+async def test_cachedmethod_returns_result_when_cache_rejects_value():
+    cache: Cache = Cache(maxsize=1, getsizeof=lambda _: 2)
+    mock = AsyncMock(side_effect=lambda self, x: x)
+    decorated = cachedmethod(resolver)(mock)
+    service = DummyService()
+    service.my_cache = cache  # type: ignore
+
+    assert await asyncio.gather(
+        decorated(service, "a"),
+        decorated(service, "a"),
+    ) == ["a", "a"]
+    assert cache == {}
+
+    calls_before = mock.call_count
+    assert await decorated(service, "a") == "a"
+    assert cache == {}
+    assert mock.call_count > calls_before
 
 
 async def test_cachedmethod_cache_clear_removes_instance_entries():

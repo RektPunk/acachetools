@@ -95,7 +95,9 @@ def _run_inflight(
 
     async def compute() -> R:
         result = await coro_factory()
-        if entry is not None and inflight_store.get(inflight_key) is entry:
+        # entry is None only when an eager task factory completes the computation
+        # before it is registered below.
+        if entry is None or inflight_store.get(inflight_key) is entry:
             with suppress(ValueError):
                 cache_store[cache_key] = result
 

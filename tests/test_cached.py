@@ -147,6 +147,26 @@ async def test_cached_propagates_value_error_from_computation():
         await decorated_fn()
 
 
+async def test_cached_works_with_eager_task_factory():
+    if not hasattr(asyncio, "eager_task_factory"):
+        pytest.skip("eager_task_factory requires Python 3.12+")
+
+    loop = asyncio.get_running_loop()
+    previous_factory = loop.get_task_factory()
+    loop.set_task_factory(asyncio.eager_task_factory)
+    try:
+        mock = AsyncMock(return_value="ok")
+        decorated_fn = cached({})(mock)
+
+        assert await decorated_fn() == "ok"
+        assert decorated_fn.cache == {(): "ok"}
+
+        assert await decorated_fn() == "ok"
+        assert mock.call_count == 1
+    finally:
+        loop.set_task_factory(previous_factory)
+
+
 async def test_cached_context_variables_are_isolated():
     ctx_var.set("parent_value")
 
