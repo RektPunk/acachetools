@@ -5,7 +5,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from cachetools import LRUCache, TTLCache
+from cachetools import Cache, LRUCache, TTLCache
 
 from acachetools import cached
 
@@ -121,6 +121,30 @@ async def test_cached_does_not_cache_failed_result():
 
     assert await decorated_fn() == "success_value"
     assert len(mock.mock_calls) == 2
+
+
+async def test_cached_returns_result_when_cache_rejects_value():
+    # cachetools raises ValueError when a value exceeds maxsize.
+    cache = Cache(maxsize=1, getsizeof=lambda _: 2)
+    mock = AsyncMock(return_value="ok")
+    decorated_fn = cached(cache)(mock)
+
+    assert await asyncio.gather(decorated_fn(), decorated_fn()) == ["ok", "ok"]
+    assert cache == {}
+
+    calls_before = mock.call_count
+    assert await decorated_fn() == "ok"
+    assert cache == {}
+    assert mock.call_count > calls_before
+
+
+async def test_cached_propagates_value_error_from_computation():
+    cache = Cache(maxsize=1, getsizeof=lambda _: 2)
+    mock = AsyncMock(side_effect=ValueError("invalid value"))
+    decorated_fn = cached(cache)(mock)
+
+    with pytest.raises(ValueError, match="invalid value"):
+        await decorated_fn()
 
 
 async def test_cached_context_variables_are_isolated():

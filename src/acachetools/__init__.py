@@ -1,5 +1,6 @@
 import asyncio
 from collections.abc import Callable, Coroutine, MutableMapping
+from contextlib import suppress
 from functools import update_wrapper
 from inspect import iscoroutinefunction
 from typing import Any, Concatenate, ParamSpec, Protocol, TypeVar, cast
@@ -95,7 +96,8 @@ def _run_inflight(
     async def compute() -> R:
         result = await coro_factory()
         if entry is not None and inflight_store.get(inflight_key) is entry:
-            cache_store[cache_key] = result
+            with suppress(ValueError):
+                cache_store[cache_key] = result
 
         return result
 
