@@ -606,3 +606,133 @@ def test_cached_rejects_pending_task_from_a_different_event_loop():
 
     assert not thread.is_alive()
     assert errors == []
+
+
+async def test_cached_info_tracks_hits_and_misses():
+    mock = AsyncMock(return_value="value")
+
+    @cached({}, info=True)
+    async def fn(x: int):
+        return await mock(x)
+
+    # first call computes -> miss
+    assert await fn(1) == "value"
+    assert fn.cache_info().hits == 0
+    assert fn.cache_info().misses == 1
+    assert fn.cache_info().currsize == 1
+
+    # same key returns cached value -> hit
+    assert await fn(1) == "value"
+    assert fn.cache_info().hits == 1
+    assert fn.cache_info().misses == 1
+
+    # different key computes -> miss
+    assert await fn(2) == "value"
+    assert fn.cache_info().hits == 1
+    assert fn.cache_info().misses == 2
+    assert fn.cache_info().currsize == 2
+    assert mock.call_count == 2
+
+
+async def test_cached_info_counts_stampede_as_single_miss():
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow():
+        started.set()
+        await release.wait()
+        return "ok"
+
+    mock = AsyncMock(side_effect=slow)
+
+    @cached({}, info=True)
+    async def fn():
+        return await mock()
+
+    tasks = [asyncio.create_task(fn()) for _ in range(5)]
+    await started.wait()
+    await asyncio.sleep(0)
+
+    # only the leader started the computation
+    assert fn.cache_info().misses == 1
+    assert fn.cache_info().hits == 0
+
+    release.set()
+    assert await asyncio.gather(*tasks) == ["ok"] * 5
+
+    # waiting callers are not counted as hits/misses; only the computation start was counted
+    assert fn.cache_info().misses == 1
+    assert fn.cache_info().hits == 0
+
+    # after completion, cached result is a hit
+    assert await fn() == "ok"
+    assert fn.cache_info().hits == 1
+    assert fn.cache_info().misses == 1
+    assert mock.call_count == 1
+
+
+async def test_cached_info_does_not_count_failed_attempt_as_hit():
+    mock = AsyncMock(side_effect=[RuntimeError("boom"), "ok"])
+
+    @cached({}, info=True)
+    async def fn():
+        return await mock()
+
+    with pytest.raises(RuntimeError, match="boom"):
+        await fn()
+
+    assert fn.cache_info() == (0, 1, None, 0)
+
+    assert await fn() == "ok"
+    assert fn.cache_info() == (0, 2, None, 1)
+
+    assert await fn() == "ok"
+    assert fn.cache_info() == (1, 2, None, 1)
+
+
+async def test_cached_cache_info_is_reset_by_cache_clear():
+    mock = AsyncMock(side_effect=[1, 2])
+
+    @cached({}, info=True)
+    async def fn(x: int):
+        return await mock(x)
+
+    assert await fn(1) == 1
+    assert await fn(1) == 1
+    assert fn.cache_info() == (1, 1, None, 1)
+
+    fn.cache_clear()
+    assert fn.cache_info() == (0, 0, None, 0)
+    assert fn.cache == {}
+
+    # cleared cache means next call recomputes
+    assert await fn(1) == 2
+    assert fn.cache_info() == (0, 1, None, 1)
+
+
+async def test_cached_without_info_does_not_expose_cache_info():
+    @cached({})
+    async def fn():
+        return "ok"
+
+    assert not hasattr(fn, "cache_info")
+
+
+async def test_cached_info_with_unstored_value_counts_miss_each_time():
+    # cache rejects values larger than maxsize, so nothing is stored
+    cache = Cache(maxsize=1, getsizeof=lambda _: 2)
+    mock = AsyncMock(return_value="ok")
+
+    @cached(cache, info=True)
+    async def fn():
+        return await mock()
+
+    assert await fn() == "ok"
+    assert await fn() == "ok"
+
+    # no cache hit was possible because value was never stored
+    assert fn.cache_info().hits == 0
+    assert fn.cache_info().misses == 2
+    assert fn.cache_info().maxsize == 1
+    assert fn.cache_info().currsize == 0
+    assert mock.call_count == 2

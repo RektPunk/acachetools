@@ -1,12 +1,12 @@
 [project]
 name = "acachetools"
-version = "0.1.6"
+version = "0.2.0"
 description = "Async cachetools decorators with stampede protection."
 readme = "README.md"
 authors = [{ name = "RektPunk", email = "rektpunk@gmail.com" }]
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 classifiers = ["Topic :: Software Development :: Libraries :: Python Modules"]
-dependencies = ["cachetools>=7.1.4"]
+dependencies = ["cachetools>=8.0.0"]
 
 [project.urls]
 repository = "https://github.com/RektPunk/acachetools"

@@ -5,6 +5,7 @@ from functools import update_wrapper
 from inspect import iscoroutinefunction
 from typing import Any, Concatenate, ParamSpec, Protocol, TypeVar, cast
 
+from cachetools import CacheInfo
 from cachetools.keys import hashkey, methodkey
 
 P = ParamSpec("P")
@@ -18,6 +19,7 @@ class CachedAsyncFunction(Protocol[P, R]):
 
     cache: MutableMapping[Any, Any]
     cache_clear: Callable[[], None]
+    cache_info: Callable[[], CacheInfo]
 
 
 class CachedAsyncMethod(Protocol[P, R]):
@@ -25,6 +27,7 @@ class CachedAsyncMethod(Protocol[P, R]):
 
     cache: Callable[[Any], MutableMapping[Any, Any]]
     cache_clear: Callable[[Any], None]
+    cache_info: Callable[[], CacheInfo]
 
 
 def _remove_if_current(
@@ -42,11 +45,16 @@ async def _run_cached(
     inflight_key: Any,
     cache_key: Any,
     coro_factory: Callable[[], Coroutine[Any, Any, R]],
+    on_hit: Callable[[], None] | None = None,
+    on_miss: Callable[[], None] | None = None,
 ) -> R:
     while True:
         # Completed results live in the user-provided cache.
         cached_value = cache_store.get(cache_key, _MISSING)
         if cached_value is not _MISSING:
+            if on_hit is not None:
+                on_hit()
+
             return cast("R", cached_value)
 
         entry = inflight_store.get(inflight_key)
@@ -69,6 +77,9 @@ async def _run_cached(
 
             # Every caller is an equal waiter.
             return await asyncio.shield(task)
+
+        if on_miss is not None:
+            on_miss()
 
         return cast(
             "R",
@@ -135,6 +146,7 @@ def cached(
     cache: MutableMapping[Any, Any],
     *,
     key: Callable[..., Any] = hashkey,
+    info: bool = False,
 ) -> Callable[[Callable[P, Coroutine[Any, Any, R]]], CachedAsyncFunction[P, R]]:
     def decorator(
         fn: Callable[P, Coroutine[Any, Any, R]],
@@ -144,6 +156,16 @@ def cached(
 
         cache_store = cache
         inflight_store: dict[Any, tuple[MutableMapping[Any, Any], asyncio.Task[R]]] = {}
+        hits = 0
+        misses = 0
+
+        def on_hit() -> None:
+            nonlocal hits
+            hits += 1
+
+        def on_miss() -> None:
+            nonlocal misses
+            misses += 1
 
         async def wrapper(
             *args: P.args,
@@ -156,14 +178,27 @@ def cached(
                 inflight_key=cache_key,
                 cache_key=cache_key,
                 coro_factory=lambda: fn(*args, **kwargs),
+                on_hit=on_hit if info else None,
+                on_miss=on_miss if info else None,
             )
 
         def cache_clear() -> None:
+            nonlocal hits, misses
             _clear_cache(cache_store, inflight_store)
+            if info:
+                hits = misses = 0
 
         wrapped = cast("CachedAsyncFunction[P, R]", update_wrapper(wrapper, fn))
         wrapped.cache = cache_store
         wrapped.cache_clear = cache_clear
+        if info:
+
+            def cache_info() -> CacheInfo:
+                maxsize = getattr(cache_store, "maxsize", None)
+                currsize = getattr(cache_store, "currsize", len(cache_store))
+                return CacheInfo(hits, misses, maxsize, currsize)
+
+            wrapped.cache_info = cache_info
 
         return wrapped
 
@@ -174,6 +209,7 @@ def cachedmethod(
     cache: Callable[[Any], MutableMapping[Any, Any]],
     *,
     key: Callable[..., Any] = methodkey,
+    info: bool = False,
 ) -> Callable[
     [Callable[Concatenate[Any, P], Coroutine[Any, Any, R]]],
     CachedAsyncMethod[P, R],
@@ -185,6 +221,16 @@ def cachedmethod(
             raise TypeError(f"Expected coroutine function, got {method!r}")
 
         inflight_store: dict[Any, tuple[MutableMapping[Any, Any], asyncio.Task[R]]] = {}
+        hits = 0
+        misses = 0
+
+        def on_hit() -> None:
+            nonlocal hits
+            hits += 1
+
+        def on_miss() -> None:
+            nonlocal misses
+            misses += 1
 
         async def wrapper(
             self: Any,
@@ -198,20 +244,29 @@ def cachedmethod(
                 inflight_store=inflight_store,
                 inflight_key=(id(cache_store), cache_key),
                 cache_key=cache_key,
-                coro_factory=lambda: method(
-                    self,
-                    *args,
-                    **kwargs,
-                ),
+                coro_factory=lambda: method(self, *args, **kwargs),
+                on_hit=on_hit if info else None,
+                on_miss=on_miss if info else None,
             )
 
         def cache_clear(self: Any) -> None:
+            nonlocal hits, misses
             cache_store = cache(self)
             _clear_cache(cache_store, inflight_store)
+            if info:
+                hits = misses = 0
 
         wrapped = cast("CachedAsyncMethod[P, R]", update_wrapper(wrapper, method))
         wrapped.cache = cache
         wrapped.cache_clear = cache_clear
+        if info:
+
+            def cache_info() -> CacheInfo:
+                # Method-level info tracks this decorator across instances.
+                # maxsize/currsize depend on the instance cache, so return None here.
+                return CacheInfo(hits, misses, None, None)
+
+            wrapped.cache_info = cache_info
 
         return wrapped
 

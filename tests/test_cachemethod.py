@@ -330,3 +330,150 @@ async def test_cachedmethod_concurrent_instances_do_not_share_inflight():
         (0, "key"),
         (1, "key"),
     ]
+
+
+async def test_cachedmethod_info_tracks_hits_and_misses():
+    mock = AsyncMock(side_effect=lambda self, x: x)
+
+    class Service:
+        def __init__(self):
+            self.cache: dict[Any, Any] = {}
+
+        @cachedmethod(lambda self: self.cache, info=True)
+        async def fn(self, x: int):
+            return await mock(self, x)
+
+    service = Service()
+
+    assert await service.fn(1) == 1
+    assert Service.fn.cache_info() == (0, 1, None, None)
+
+    assert await service.fn(1) == 1
+    assert Service.fn.cache_info() == (1, 1, None, None)
+
+    assert await service.fn(2) == 2
+    assert Service.fn.cache_info() == (1, 2, None, None)
+    assert mock.call_count == 2
+
+
+async def test_cachedmethod_info_counts_stampede_as_single_miss():
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow(self):
+        started.set()
+        await release.wait()
+        return "ok"
+
+    mock = AsyncMock(side_effect=slow)
+
+    class Service:
+        def __init__(self):
+            self.cache: dict[Any, Any] = {}
+
+        @cachedmethod(lambda self: self.cache, info=True)
+        async def fn(self):
+            return await mock(self)
+
+    service = Service()
+    tasks = [asyncio.create_task(service.fn()) for _ in range(5)]
+    await started.wait()
+    await asyncio.sleep(0)
+
+    assert Service.fn.cache_info().misses == 1
+    assert Service.fn.cache_info().hits == 0
+
+    release.set()
+    assert await asyncio.gather(*tasks) == ["ok"] * 5
+
+    # no duplicate miss/hit for joined waiters
+    assert Service.fn.cache_info() == (0, 1, None, None)
+
+    assert await service.fn() == "ok"
+    assert Service.fn.cache_info() == (1, 1, None, None)
+    assert mock.call_count == 1
+
+
+async def test_cachedmethod_info_does_not_count_failed_attempt_as_hit():
+    mock = AsyncMock(side_effect=[RuntimeError("boom"), "ok"])
+
+    class Service:
+        def __init__(self):
+            self.cache: dict[Any, Any] = {}
+
+        @cachedmethod(lambda self: self.cache, info=True)
+        async def fn(self):
+            return await mock(self)
+
+    service = Service()
+
+    with pytest.raises(RuntimeError, match="boom"):
+        await service.fn()
+    assert Service.fn.cache_info() == (0, 1, None, None)
+
+    assert await service.fn() == "ok"
+    assert Service.fn.cache_info() == (0, 2, None, None)
+
+    assert await service.fn() == "ok"
+    assert Service.fn.cache_info() == (1, 2, None, None)
+
+
+async def test_cachedmethod_cache_info_is_reset_by_cache_clear():
+    mock = AsyncMock(side_effect=[1, 2])
+
+    class Service:
+        def __init__(self):
+            self.cache: dict[Any, Any] = {}
+
+        @cachedmethod(lambda self: self.cache, info=True)
+        async def fn(self, x: int):
+            return await mock(self, x)
+
+    service = Service()
+
+    assert await service.fn(1) == 1
+    assert await service.fn(1) == 1
+    assert Service.fn.cache_info() == (1, 1, None, None)
+
+    Service.fn.cache_clear(service)
+    assert Service.fn.cache_info() == (0, 0, None, None)
+    assert service.cache == {}
+
+    assert await service.fn(1) == 2
+    assert Service.fn.cache_info() == (0, 1, None, None)
+
+
+async def test_cachedmethod_without_info_does_not_expose_cache_info():
+    class Service:
+        def __init__(self):
+            self.cache: dict[Any, Any] = {}
+
+        @cachedmethod(lambda self: self.cache)
+        async def fn(self):
+            return "ok"
+
+    assert not hasattr(Service.fn, "cache_info")
+
+
+async def test_cachedmethod_info_is_shared_across_instances_but_cache_is_not():
+    mock = AsyncMock(side_effect=lambda self, x: (id(self), x))
+
+    class Service:
+        def __init__(self):
+            self.cache: dict[Any, Any] = {}
+
+        @cachedmethod(lambda self: self.cache, info=True)
+        async def fn(self, x: int):
+            return await mock(self, x)
+
+    a = Service()
+    b = Service()
+
+    assert await a.fn(1) == (id(a), 1)
+    assert await b.fn(1) == (id(b), 1)  # different instance cache -> miss
+    assert Service.fn.cache_info() == (0, 2, None, None)
+
+    assert await a.fn(1) == (id(a), 1)  # hit on a's cache
+    assert await b.fn(1) == (id(b), 1)  # hit on b's cache
+    assert Service.fn.cache_info() == (2, 2, None, None)
+    assert mock.call_count == 2
