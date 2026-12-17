@@ -3,15 +3,21 @@ from collections.abc import Callable, Coroutine, MutableMapping
 from contextlib import suppress
 from functools import update_wrapper
 from inspect import iscoroutinefunction
-from typing import Any, Concatenate, ParamSpec, Protocol, TypeVar, cast
+from typing import Any, Concatenate, NamedTuple, ParamSpec, Protocol, TypeVar, cast
 
-from cachetools import CacheInfo
 from cachetools.keys import hashkey, methodkey
 
 P = ParamSpec("P")
 R = TypeVar("R", covariant=True)
 
 _MISSING = object()
+
+
+class CacheInfo(NamedTuple):
+    hits: int | None
+    misses: int | None
+    maxsize: int | None
+    currsize: int | None
 
 
 class CachedAsyncFunction(Protocol[P, R]):
@@ -191,14 +197,15 @@ def cached(
         wrapped = cast("CachedAsyncFunction[P, R]", update_wrapper(wrapper, fn))
         wrapped.cache = cache_store
         wrapped.cache_clear = cache_clear
-        if info:
 
-            def cache_info() -> CacheInfo:
-                maxsize = getattr(cache_store, "maxsize", None)
-                currsize = getattr(cache_store, "currsize", len(cache_store))
-                return CacheInfo(hits, misses, maxsize, currsize)
+        def cache_info() -> CacheInfo:
+            if not info:
+                return CacheInfo(None, None, None, None)
+            maxsize = getattr(cache_store, "maxsize", None)
+            currsize = getattr(cache_store, "currsize", len(cache_store))
+            return CacheInfo(hits, misses, maxsize, currsize)
 
-            wrapped.cache_info = cache_info
+        wrapped.cache_info = cache_info
 
         return wrapped
 
@@ -259,14 +266,17 @@ def cachedmethod(
         wrapped = cast("CachedAsyncMethod[P, R]", update_wrapper(wrapper, method))
         wrapped.cache = cache
         wrapped.cache_clear = cache_clear
-        if info:
 
-            def cache_info() -> CacheInfo:
-                # Method-level info tracks this decorator across instances.
-                # maxsize/currsize depend on the instance cache, so return None here.
-                return CacheInfo(hits, misses, None, None)
+        def cache_info() -> CacheInfo:
+            # Method-level info tracks this decorator across instances.
+            # maxsize/currsize depend on the instance cache, so return None here.
+            return (
+                CacheInfo(hits, misses, None, None)
+                if info
+                else CacheInfo(None, None, None, None)
+            )
 
-            wrapped.cache_info = cache_info
+        wrapped.cache_info = cache_info
 
         return wrapped
 

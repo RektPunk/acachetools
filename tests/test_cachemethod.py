@@ -452,7 +452,7 @@ async def test_cachedmethod_without_info_does_not_expose_cache_info():
         async def fn(self):
             return "ok"
 
-    assert not hasattr(Service.fn, "cache_info")
+    assert Service.fn.cache_info() == (None, None, None, None)
 
 
 async def test_cachedmethod_info_is_shared_across_instances_but_cache_is_not():

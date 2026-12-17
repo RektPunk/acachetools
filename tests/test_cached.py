@@ -715,7 +715,7 @@ async def test_cached_without_info_does_not_expose_cache_info():
     async def fn():
         return "ok"
 
-    assert not hasattr(fn, "cache_info")
+    assert fn.cache_info() == (None, None, None, None)
 
 
 async def test_cached_info_with_unstored_value_counts_miss_each_time():
