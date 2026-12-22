@@ -1,6 +1,4 @@
-<div style="text-align: center;">
-  <img src="https://capsule-render.vercel.app/api?type=transparent&fontColor=0047AB&text=acachetools&height=120&fontSize=90">
-</div>
+# acachetools
 
 **acachetools** provides asyncio-compatible versions of `cachetools.cached()` and `cachetools.cachedmethod()`, with support for [`cachetools`](https://github.com/tkem/cachetools) cache implementations such as `TTLCache` and `LRUCache`. Concurrent calls with the same cache key share a single in-flight computation, preventing cache stampedes.
 
